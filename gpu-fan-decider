@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""
+gpu-fan-decider — the fan policy daemon.
+
+Reads the GPU temperature of every Proxmox guest that has a PCI-passthrough
+card, and publishes the fan value that gpu-fan-setter should apply. It never
+writes to iLO itself; it only writes one integer to /run/gpu-fan/desired.
+
+It is deliberately conservative: the fans only go quiet when *every*
+passthrough guest is answering with a fresh temperature. Any single guest
+that is missing, not responding, or that dies mid-flight -> value 0 (60%,
+the safe default). "If any doubt, 60%."
+
+How a guest's temperature gets here (no guest install beyond the stock
+qemu-guest-agent):
+
+  1. This process opens a virtio-vsock listener on the Proxmox host.
+  2. For each passthrough guest it launches a tiny in-guest "producer" via
+     `qm guest exec` (the qemu guest agent). The producer reads the AMD GPU
+     junction temperature from sysfs and streams it to the host over vsock.
+  3. The host identifies each stream by the connection's vsock CID. We use
+     the convention guest-cid == VMID (set when the device is added — see
+     docs), so the mapping is trivial.
+
+This script contains NO credentials. Everything is configurable via env:
+
+    VSOCK_PORT   vsock port shared by all guests (default 1234)
+    STATE_DIR    where to write "desired" (default /run/gpu-fan)
+    T_QUIET      junction temp (degC) at/below which fans go quietest (45)
+    T_MAX        junction temp (degC) at/above which fans go loudest (75)
+    FRESH        a guest temp older than this many seconds = "not responding"
+"""
+
+import os
+import re
+import selectors
+import socket
+import subprocess
+import sys
+import time
+
+def log(msg):
+    print(f"gpu-fan-decider: {msg}", file=sys.stderr, flush=True)
+
+# --- vsock -----------------------------------------------------------------
+AF_VSOCK = getattr(socket, "AF_VSOCK", 40)   # 40 is AF_VSOCK on Linux
+CID_ANY = 0xFFFFFFFF                          # bind the host listener on "any"
+VSOCK_PORT = int(os.environ.get("VSOCK_PORT", "1234"))
+
+# --- policy timing (seconds) ------------------------------------------------
+FRESH = float(os.environ.get("FRESH", "3"))       # temp older than this = not responding
+REAP = float(os.environ.get("REAP", "30"))        # close a connection silent this long
+RELAUNCH = float(os.environ.get("RELAUNCH", "10"))  # min gap between producer (re)launches
+DISCOVERY = float(os.environ.get("DISCOVERY", "15"))  # re-scan guests this often
+POLL = float(os.environ.get("POLL", "1"))         # loop interval
+
+# --- temperature -> fan value ----------------------------------------------
+# Junction temp drives a linear ramp between two edges:
+#   <= T_QUIET -> value 50  (= 30% duty, quietest)
+#   >= T_MAX   -> value 0   (= 60% duty, loudest/safe)
+# In between, one unit per step (0..50), never quantised to coarse blocks.
+T_QUIET = float(os.environ.get("T_QUIET", "45"))
+T_MAX = float(os.environ.get("T_MAX", "75"))
+
+STATE_DIR = os.environ.get("STATE_DIR", "/run/gpu-fan")
+DESIRED_FILE = os.path.join(STATE_DIR, "desired")
+
+# --- the producer that runs INSIDE each guest -------------------------------
+# Launched over qemu guest-agent. It finds the AMD GPU's hwmon sysfs dir
+# (the one exposing a "junction" temp2_input), then streams j=/e=/m= lines
+# to the host over vsock, reconnecting if the host or connection goes away.
+PRODUCER = r'''
+import socket, time, glob, os
+# Single-instance guard: exit if another producer is already alive. Without
+# this, a decider restart would launch a second producer for the same guest
+# and the two would fight over the connection (see docs).
+_lock = "/tmp/.gpufan-producer.pid"
+try:
+    os.kill(int(open(_lock).read().strip()), 0)   # raises if the old PID is gone
+    raise SystemExit                              # another producer is alive -> exit
+except FileNotFoundError:
+    pass
+except (ProcessLookupError, ValueError, PermissionError):
+    pass                                          # stale lock -> proceed
+open(_lock, "w").write(str(os.getpid()))
+def hw():
+    for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*"):
+        if os.path.exists(p + "/temp2_input"):
+            return p
+    raise SystemExit("no GPU hwmon found")
+S = hw()
+while True:
+    try:
+        s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        s.connect((2, @PORT@))            # CID 2 = the host
+        while True:
+            j = open(S + "/temp2_input").read().strip()  # junction, millideg C
+            e = open(S + "/temp1_input").read().strip()  # edge
+            m = open(S + "/temp3_input").read().strip()  # memory
+            s.sendall(("j=%s e=%s m=%s\n" % (j, e, m)).encode())
+            time.sleep(1)
+    except Exception:
+        time.sleep(2)                     # connection lost -> reconnect
+'''.replace("@PORT@", str(VSOCK_PORT))
+
+
+def qm(*args):
+    # timeout keeps a hung `qm` (guest-agent) call from stalling the loop,
+    # which would otherwise make the setter see a stale value and go 60%.
+    try:
+        return subprocess.run(["qm"] + list(args), capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        # treat as "nothing found" — the conservative default (60%)
+        return subprocess.CompletedProcess(args, returncode=1, stdout="", stderr="")
+
+
+def discover_guests():
+    """Return the set of VMIDs that have at least one PCI-passthrough device.
+
+    Reads the PVE config files directly (/etc/pve/qemu-server/<vmid>.conf)
+    rather than shelling out to `qm config` per VM — `qm` is a perl script
+    that costs ~1.3 s per call, so doing it for every VM on every discovery
+    pass stalls the loop long enough to make the setter see a stale value
+    and revert to 60%. A direct file read is milliseconds.
+    """
+    guests = set()
+    try:
+        names = os.listdir("/etc/pve/qemu-server")
+    except OSError:
+        return guests
+    for name in names:
+        if not name.endswith(".conf"):
+            continue
+        try:
+            with open(f"/etc/pve/qemu-server/{name}") as fh:
+                cfg = fh.read()
+        except OSError:
+            continue
+        # Only the *active* section counts: snapshot sections are stored in
+        # the same file under "[snapshot-name]" headers, and a hostpci line
+        # in an old snapshot must not make us treat the VM as passthrough.
+        active = cfg.split("\n[", 1)[0]
+        if re.search(r"^hostpci\d+:", active, re.M):
+            guests.add(name[:-5])
+    return guests
+
+
+def launch_producer(vmid):
+    # --synchronous 0: don't wait; we only care that it starts and connects
+    # back over vsock. Runs `python3 -c <script>` inside the guest.
+    qm("guest", "exec", vmid, "--synchronous", "0",
+       "--", "python3", "-c", PRODUCER)
+
+
+def temp_to_value(junction_c):
+    """Map a junction temperature (degC) to a FanPercentAdjust value (0..50)."""
+    if junction_c <= T_QUIET:
+        return 50
+    if junction_c >= T_MAX:
+        return 0
+    return round(50 * (T_MAX - junction_c) / (T_MAX - T_QUIET))
+
+
+def write_desired(value):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = DESIRED_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(str(int(value)))
+    os.replace(tmp, DESIRED_FILE)  # atomic: the setter never reads a half-written file
+
+
+class Guest:
+    def __init__(self, vmid):
+        self.vmid = vmid
+        self.sock = None         # live vsock connection (None = disconnected)
+        self.buf = b""           # partial-line buffer
+        self.junction = None     # last junction temp, millideg C
+        self.last_seen = 0.0     # time of last good line
+        self.last_launch = 0.0   # when we last (re)launched its producer
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    write_desired(0)  # start in the safe state until we know better
+
+    listener = socket.socket(AF_VSOCK, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((CID_ANY, VSOCK_PORT))
+    listener.listen(16)
+    listener.setblocking(False)
+
+    sel = selectors.DefaultSelector()
+    sel.register(listener, selectors.EVENT_READ, data=None)  # None marks the listener
+
+    guests = {}            # vmid -> Guest
+    last_discover = 0.0
+    last_value = None      # for a one-line log when the fan value changes
+
+    while True:
+        for key, _ in sel.select(timeout=POLL):
+            if key.fileobj is listener:
+                conn, addr = listener.accept()
+                vmid = str(addr[0])            # guest-cid == vmid, by convention
+                g = guests.setdefault(vmid, Guest(vmid))
+                if g.sock is not None:         # reconnect: drop the old socket first
+                    sel.unregister(g.sock)
+                    g.sock.close()
+                g.sock = conn
+                g.buf = b""
+                g.last_seen = time.time()   # the connection itself is activity; don't reap it before its first line
+                conn.setblocking(False)
+                sel.register(conn, selectors.EVENT_READ, data=vmid)
+                continue
+            # data from a guest
+            vmid = key.data
+            g = guests[vmid]
+            try:
+                chunk = g.sock.recv(4096)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                chunk = b""
+            if not chunk:                      # guest closed the connection
+                sel.unregister(g.sock)
+                g.sock.close()
+                g.sock = None
+                g.last_seen = 0.0
+                continue
+            g.buf += chunk
+            while b"\n" in g.buf:
+                line, g.buf = g.buf.split(b"\n", 1)
+                m = re.search(r"j=(\d+)", line.decode(errors="ignore"))
+                if m:
+                    g.junction = int(m.group(1))
+                    g.last_seen = time.time()
+
+        now = time.time()
+
+        # (re)launch producers for guests that are not currently connected
+        if now - last_discover >= DISCOVERY:
+            last_discover = now
+            for vmid in discover_guests():
+                g = guests.setdefault(vmid, Guest(vmid))
+                if g.sock is None and (now - g.last_launch) >= RELAUNCH:
+                    launch_producer(vmid)
+                    g.last_launch = now
+
+        # reap connections that went silent (producer hung) to force a clean retry
+        for g in guests.values():
+            if g.sock is not None and (now - g.last_seen) > REAP:
+                sel.unregister(g.sock)
+                g.sock.close()
+                g.sock = None
+                g.last_seen = 0.0
+
+        # decide the value — conservative: any doubt -> 0 (60%)
+        value = 0
+        if guests:
+            hottest = None
+            ok = True
+            for g in guests.values():
+                if g.junction is None or (now - g.last_seen) > FRESH:
+                    ok = False            # one guest silent -> everything goes to 60%
+                    break
+                t = g.junction / 1000.0
+                hottest = t if hottest is None else max(hottest, t)
+            if ok and hottest is not None:
+                value = temp_to_value(hottest)  # the hottest GPU decides the fan speed
+        if value != last_value:
+            log(f"fan value -> {value} ({len(guests)} guest(s))")
+            last_value = value
+        write_desired(value)
+
+
+if __name__ == "__main__":
+    main()

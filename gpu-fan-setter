@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""
+gpu-fan-setter — the fan actuator and watchdog.
+
+This is the *only* process that writes to iLO. It does not read any GPU
+temperature and it does not talk to any VM. Its single job is to hold the
+latest "desired fan value" that gpu-fan-decider publishes, re-apply it to
+iLO, and — the important part — fall back to the safe value 0 if the decider
+stops publishing (crashes, hangs, or is stopped).
+
+Why two processes? The decider is the complicated part (vsock, guest
+discovery, qemu guest-agent exec). If that part dies, this tiny process must
+keep running and keep the fans SAFE. Keeping it a separate, dependency-free
+process is exactly what makes that guarantee hold: "if the host daemon stops
+telling me what to do, I go back to 60%."
+
+The value it writes is iLO 5's `Oem.Hpe.FanPercentAdjust`, an integer bias.
+On iLO 5 its effect is a linear bias on the fan duty:
+
+        duty% = 60 - 0.6 * value
+
+so  value 0  -> 60% duty (iLO default, loud but safe)
+    value 50 -> 30% duty (quietest).
+
+This script contains NO credentials. It reads them from the environment
+(injected by systemd via an EnvironmentFile, or by the shell):
+
+    ILO_ADDR     iLO hostname/IP, e.g. 192.168.1.10
+    ILO_USER     iLO user with Redfish permission
+    ILO_PASS     its password
+    STATE_DIR    dir where the decider writes "desired" (default /run/gpu-fan)
+    LEASE        seconds after which a stale "desired" means "fall back to 0"
+"""
+
+import base64
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.request
+
+STATE_DIR = os.environ.get("STATE_DIR", "/run/gpu-fan")
+DESIRED_FILE = os.path.join(STATE_DIR, "desired")
+
+# Watchdog timing (all overridable via env).
+LEASE = float(os.environ.get("LEASE", "5"))       # stale "desired" older than this -> value 0
+POLL = float(os.environ.get("POLL", "2"))         # loop interval, seconds
+REASSERT = float(os.environ.get("REASSERT", "30"))  # re-PATCH even if unchanged (catch iLO drift)
+
+ILO_ADDR = os.environ["ILO_ADDR"]
+ILO_USER = os.environ["ILO_USER"]
+ILO_PASS = os.environ["ILO_PASS"]
+THERMAL_URL = f"https://{ILO_ADDR}/redfish/v1/Chassis/1/Thermal/"
+
+
+def patch_fan(value):
+    """Write FanPercentAdjust=value to iLO over Redfish. Return True on success."""
+    body = json.dumps({"Oem": {"Hpe": {"FanPercentAdjust": int(value)}}}).encode()
+    auth = base64.b64encode(f"{ILO_USER}:{ILO_PASS}".encode()).decode()
+    # iLO ships a self-signed cert; we accept it rather than shipping a CA.
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(THERMAL_URL, data=body, method="PATCH")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Basic " + auth)
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+            return resp.status in (200, 204)
+    except Exception as exc:
+        print(f"gpu-fan-setter: iLO PATCH failed: {exc}", file=sys.stderr)
+        return False
+
+
+def read_desired():
+    """Return (value, age_seconds). (None, inf) if the file is missing/unreadable."""
+    try:
+        age = time.time() - os.path.getmtime(DESIRED_FILE)
+        with open(DESIRED_FILE) as fh:
+            value = int(fh.read().strip())
+        return value, age
+    except Exception:
+        return None, float("inf")
+
+
+def main():
+    last = None
+    last_assert = 0.0
+    while True:
+        value, age = read_desired()
+        if age > LEASE:
+            value = 0  # watchdog: decider stopped telling us what to do -> 60%
+        value = max(0, min(50, value))
+        now = time.time()
+        # PATCH on change, plus a periodic re-assert so iLO can't drift back
+        # to 60% on its own without us noticing.
+        if value != last or (now - last_assert) >= REASSERT:
+            if patch_fan(value):
+                print(f"gpu-fan-setter: FanPercentAdjust={value}", file=sys.stderr, flush=True)
+                last = value
+                last_assert = now
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    main()

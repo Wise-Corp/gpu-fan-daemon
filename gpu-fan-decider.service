@@ -1,0 +1,14 @@
+[Unit]
+Description=HPE GPU fan policy daemon — reads passthrough GPU temps over vsock
+After=network-online.target gpu-fan-setter.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Must run as root: needs to call `qm` (guest-agent exec) and bind a vsock socket.
+ExecStart=/usr/local/sbin/gpu-fan-decider
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

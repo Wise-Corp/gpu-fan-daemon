@@ -1,0 +1,16 @@
+[Unit]
+Description=HPE iLO fan actuator (watchdog) — writes Oem.Hpe.FanPercentAdjust
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Credentials live in this file, NOT in the script or this unit.
+# Create it with: install -m 600 /dev/null /etc/gpu-fan/ilo.env  (see install.sh)
+EnvironmentFile=-/etc/gpu-fan/ilo.env
+ExecStart=/usr/local/sbin/gpu-fan-setter
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

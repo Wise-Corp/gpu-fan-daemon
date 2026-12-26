@@ -4,6 +4,8 @@ Let HPE iLO 5 fans run quiet on a server with one or more *non-HPE* GPUs,
 while keeping the hardware fail-safe (60% duty) as the default whenever
 anything is uncertain.
 
+Tested on an HPE ProLiant Gen10+ server with iLO 5.
+
 HPE iLO 5's fail-safe cooling policy only reads the temperature of
 HPE-qualified PCIe cards. For any other high-power card it can't see a
 temperature, so it pins every fan at 60% — loud, but safe. This daemon reads

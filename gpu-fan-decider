@@ -6,8 +6,8 @@ Reads the GPU temperature of every Proxmox guest that has a PCI-passthrough
 card, and publishes the fan value that gpu-fan-setter should apply. It never
 writes to iLO; it only writes one integer to /run/gpu-fan/desired. The one
 thing it does read from iLO is the Chassis Thermal resource — and only to
-log the fan speeds and the inlet/outlet air temperatures whenever the fan
-value changes (see THERMO_* below).
+log the fan speeds and the inlet/outlet air temperatures, alongside the
+measured GPU temps, whenever the fan value changes (see THERMO_* below).
 
 It is deliberately conservative: the fans only go quiet when *every*
 passthrough guest is answering with a fresh temperature. Any single guest
@@ -37,6 +37,9 @@ This script contains NO credentials. Everything is configurable via env:
     ILO_USER     iLO user with Redfish permission (read-only use)
     ILO_PASS     its password
     THERMO_TIMEOUT  seconds to wait for the iLO thermal GET (default 10)
+    OUTLET_SENSOR   name of an iLO temperature sensor to log as "outlet"
+                    when iLO exposes no Exhaust-context sensor (some
+                    platforms, e.g. this DL385 Gen10 Plus, have none)
 
 The ILO_* variables are OPTIONAL: without them the decider still runs, it
 just logs value changes without the fan speeds / air temperatures.
@@ -95,6 +98,7 @@ ILO_PASS = os.environ.get("ILO_PASS", "")
 THERMAL_URL = (f"https://{ILO_ADDR}/redfish/v1/Chassis/1/Thermal/"
                if ILO_ADDR else None)
 THERMO_TIMEOUT = float(os.environ.get("THERMO_TIMEOUT", "10"))
+OUTLET_SENSOR = os.environ.get("OUTLET_SENSOR", "")
 
 # --- the producer that runs INSIDE each guest -------------------------------
 # Launched over qemu guest-agent. It finds every AMD GPU hwmon sysfs dir
@@ -220,10 +224,11 @@ def write_desired(value):
 
 def read_thermals():
     """GET iLO's Thermal resource (read-only) and return
-    (fan_strings, intake_c, exhaust_c): fan_strings is a list of
-    "Name=Reading Units" entries for every fan iLO reports; the two air
-    temperatures are the first Intake/Exhaust sensors, or None. Raises on
-    any failure (network, auth, JSON)."""
+    (fans, intake_c, exhaust_c): fans is a list of (name, reading, units)
+    tuples for every fan iLO reports; intake is the first Intake-context
+    temperature; exhaust is the first Exhaust-context one, or — when the
+    platform has none — the temperature of the sensor named OUTLET_SENSOR.
+    None where absent. Raises on any failure (network, auth, JSON)."""
     auth = base64.b64encode(f"{ILO_USER}:{ILO_PASS}".encode()).decode()
     # iLO ships a self-signed cert; we accept it rather than shipping a CA
     # (same policy as gpu-fan-setter).
@@ -234,14 +239,9 @@ def read_thermals():
     req.add_header("Authorization", "Basic " + auth)
     with urllib.request.urlopen(req, timeout=THERMO_TIMEOUT, context=ctx) as resp:
         data = json.loads(resp.read().decode())
-    fans = []
-    for f in data.get("Fans", []):
-        r = f.get("Reading")
-        u = f.get("ReadingUnits", "")
-        if u == "Percent":
-            u = "%"
-        fans.append(f"{f.get('Name', '?')}={r if r is not None else '-'}{u}")
-    intake = exhaust = None
+    fans = [(f.get("Name", "?"), f.get("Reading"), f.get("ReadingUnits", ""))
+            for f in data.get("Fans", [])]
+    intake = exhaust = proxy = None
     for t in data.get("Temperatures", []):
         v = t.get("ReadingCelsius")
         if v is None:
@@ -251,14 +251,48 @@ def read_thermals():
             intake = v
         elif pc == "Exhaust" and exhaust is None:
             exhaust = v
+        if OUTLET_SENSOR and t.get("Name") == OUTLET_SENSOR and proxy is None:
+            proxy = v
+    if exhaust is None:
+        exhaust = proxy   # no real exhaust sensor -> the chosen proxy
     return fans, intake, exhaust
 
 
-def log_value_change(value, n_guests):
-    """Log a fan-value change, with the current fan speeds and inlet/outlet
-    air temperatures from iLO. The iLO GET runs in a background thread so it
-    can never block the decision loop (see the note at THERMAL_URL)."""
-    base = f"fan value -> {value} ({n_guests} guest(s))"
+def format_fans(fans):
+    """Compact "fans%: A/B/C" when every fan reports Percent, else the
+    verbose "fans: Fan 1=34% Fan 2=…" form (names kept so a failing fan can
+    be identified)."""
+    if fans and all(u == "Percent" and r is not None for _, r, u in fans):
+        return "fans%: " + "/".join(str(r) for _, r, _ in fans)
+    out = []
+    for name, r, u in fans:
+        u = "%" if u == "Percent" else u
+        out.append(f"{name}={r if r is not None else '-'}{u}")
+    return "fans: " + (" ".join(out) if out else "none")
+
+
+def format_gpus(guests):
+    """One token per known guest, junction temp (degC) per card, e.g.
+    "192254126:j=45.0/38.0". A guest with no data yet is "j=?"."""
+    parts = []
+    for vmid in sorted(guests):
+        g = guests[vmid]
+        if g.junctions:
+            j = "/".join(f"{v / 1000.0:.1f}"
+                         for _, v in sorted(g.junctions.items()))
+        else:
+            j = "?"
+        parts.append(f"{vmid}:j={j}")
+    return " ".join(parts)
+
+
+def log_value_change(value, guests):
+    """Log a fan-value change, with the measured GPU temps, the current fan
+    speeds and the inlet/outlet air temperatures from iLO. The iLO GET runs
+    in a background thread so it can never block the decision loop (see the
+    note at THERMAL_URL)."""
+    base = (f"fan value -> {value} ({len(guests)} guest(s))"
+            f" | gpus: {format_gpus(guests)}")
     if THERMAL_URL is None:
         log(base)
         return
@@ -266,7 +300,7 @@ def log_value_change(value, n_guests):
     def fetch():
         try:
             fans, inlet, exhaust = read_thermals()
-            msg = base + f" | fans: {' '.join(fans) if fans else 'none'}"
+            msg = base + f" | {format_fans(fans)}"
             if inlet is not None:
                 msg += f" | inlet={inlet}\u00b0C"
             if exhaust is not None:
@@ -282,7 +316,8 @@ class Guest:
         self.vmid = vmid
         self.sock = None         # live vsock connection (None = disconnected)
         self.buf = b""           # partial-line buffer
-        self.junction = None     # last junction temp, millideg C
+        self.junction = None     # hottest junction of the last good sample, millideg C
+        self.junctions = {}      # last good sample per card: {card_index: millideg C}
         self.last_seen = 0.0     # time of last good line
         self.last_launch = 0.0   # when we last (re)launched its producer
 
@@ -348,6 +383,7 @@ def main():
                     jt = {int(i): int(v) for i, v in re.findall(r"j(\d+)=(\d+)", text)}
                     if n > 0 and all(k in jt for k in range(n)):
                         g.junction = max(jt.values())   # hottest card in this guest
+                        g.junctions = jt                # kept for the change log
                         g.last_seen = time.time()
 
         now = time.time()
@@ -383,7 +419,7 @@ def main():
             if ok and hottest is not None:
                 value = temp_to_value(hottest)  # the hottest GPU decides the fan speed
         if value != last_value:
-            log_value_change(value, len(guests))
+            log_value_change(value, guests)
             last_value = value
         write_desired(value)
 

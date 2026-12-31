@@ -129,13 +129,20 @@ cooling state and logs it in the same line, in the daemon's normal log
 (journald):
 
 ```
-gpu-fan-decider: fan value -> 12 (3 guest(s)) | fans: Fan 1=34% Fan 2=34% Fan 3=34% Fan 4=34% Fan 5=34% Fan 6=34% | inlet=23.0°C outlet=41.0°C
+gpu-fan-decider: fan value -> 50 (1 guest(s)) | gpus: 192254126:j=45.0/38.0 | fans%: 35/35/35/35/35/35 | inlet=16°C outlet=24°C
 ```
 
-* `fans:` — every fan iLO reports in `/redfish/v1/Chassis/1/Thermal`
-  (`Fans[]`, name + reading + units), typically the 6 chassis fans.
-* `inlet=…` / `outlet=…` — the air temperatures: the first `Temperatures[]`
-  entry whose `PhysicalContext` is `Intake` / `Exhaust`.
+* `gpus:` — the measured GPU junction temperatures, per guest per card
+  (`j=45.0/38.0` = card 0 / card 1, °C); `j=?` while a guest has no sample.
+* `fans%:` — the fan readings in iLO's `Fans[]` order, compacted to `A/B/C…`
+  when every fan reports Percent (the iLO 5 case). Non-Percent readings fall
+  back to the verbose `fans: Fan 1=34% Fan 2=…` form so a failing fan stays
+  identifiable.
+* `inlet=…` — the first `Temperatures[]` entry whose `PhysicalContext` is
+  `Intake`.
+* `outlet=…` — the first Exhaust-context sensor. Platforms that expose none
+  (some iLO 5s only report an inlet air sensor) log the sensor named by
+  `OUTLET_SENSOR` from `/etc/gpu-fan/ilo.env` instead.
 * The measurement is a **read-only GET** that runs in a **background thread**
   so a slow or dead iLO can never stall the decision loop (a stalled loop
   would age `desired` past the setter's lease and briefly force 60% for no
@@ -191,10 +198,10 @@ scripts in `/usr/local/sbin`, the units in `/etc/systemd/system`, ships
 
 ```bash
 # build (plain dpkg-deb, no debhelper needed)
-./build-deb.sh          # -> gpu-fan-daemon_1.0.1_all.deb
+./build-deb.sh          # -> gpu-fan-daemon_1.0.2_all.deb
 
 # install on the Proxmox host (root); provide credentials via env
-ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.1_all.deb
+ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.2_all.deb
 
 # the package does NOT auto-start the services (the setter would crash-loop
 # until ilo.env exists). After the credentials file is in place:
@@ -265,6 +272,7 @@ Fail-safe checks:
 | `LEASE`          | `5`             | stale `desired` older than this (s) = fall back    |
 | `REASSERT`       | `30`            | re-PATCH interval (s), even if unchanged           |
 | `THERMO_TIMEOUT` | `10`            | iLO thermal GET timeout (s), decider log only      |
+| `OUTLET_SENSOR`  | (none)          | sensor NAME logged as `outlet=` when iLO exposes no Exhaust-context sensor |
 
 ## License
 

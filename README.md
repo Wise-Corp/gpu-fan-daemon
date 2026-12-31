@@ -122,15 +122,21 @@ streams `n=1 j0=… e0=… m0=…` — backward compatible.
   **hottest** GPU across all guests.
 * 60% is always the default state.
 
-#### Thermal log on every value change
+#### Thermal log on every value or temperature change
 
-Each time the decider changes the fan value it also measures the current
-cooling state and logs it in the same line, in the daemon's normal log
-(journald):
+Each time the decider changes the fan value — **or** the hottest junction
+moves by ≥ `T_LOG_STEP` (default 1 °C) while the fan value stays put — it
+measures the current cooling state and logs it in one line, in the daemon's
+normal log (journald):
 
 ```
 gpu-fan-decider: fan value -> 50 (1 guest(s)) | gpus: 192254126:j=45.0/38.0 | fans%: 35/35/35/35/35/35 | inlet=16°C outlet=24°C
+gpu-fan-decider: junction -> 46.3 (1 guest(s)) | gpus: 192254126:j=46.3/45.1 | fans%: 35/35/35/35/35/35 | inlet=16°C outlet=24°C
 ```
+
+The first line is a fan-value change; the second is a pure temperature step.
+Both carry the full snapshot, so the junction trace is visible in the logs
+even between fan-value changes.
 
 * `gpus:` — the measured GPU junction temperatures, per guest per card
   (`j=45.0/38.0` = card 0 / card 1, °C); `j=?` while a guest has no sample.
@@ -198,10 +204,10 @@ scripts in `/usr/local/sbin`, the units in `/etc/systemd/system`, ships
 
 ```bash
 # build (plain dpkg-deb, no debhelper needed)
-./build-deb.sh          # -> gpu-fan-daemon_1.0.2_all.deb
+./build-deb.sh          # -> gpu-fan-daemon_1.0.3_all.deb
 
 # install on the Proxmox host (root); provide credentials via env
-ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.2_all.deb
+ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.3_all.deb
 
 # the package does NOT auto-start the services (the setter would crash-loop
 # until ilo.env exists). After the credentials file is in place:
@@ -273,6 +279,7 @@ Fail-safe checks:
 | `REASSERT`       | `30`            | re-PATCH interval (s), even if unchanged           |
 | `THERMO_TIMEOUT` | `10`            | iLO thermal GET timeout (s), decider log only      |
 | `OUTLET_SENSOR`  | (none)          | sensor NAME logged as `outlet=` when iLO exposes no Exhaust-context sensor |
+| `T_LOG_STEP`     | `1.0`           | log a `junction ->` line per this many °C of movement |
 
 ## License
 

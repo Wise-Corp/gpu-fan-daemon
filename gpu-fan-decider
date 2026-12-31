@@ -7,7 +7,8 @@ card, and publishes the fan value that gpu-fan-setter should apply. It never
 writes to iLO; it only writes one integer to /run/gpu-fan/desired. The one
 thing it does read from iLO is the Chassis Thermal resource — and only to
 log the fan speeds and the inlet/outlet air temperatures, alongside the
-measured GPU temps, whenever the fan value changes (see THERMO_* below).
+measured GPU temps, whenever the fan value changes or the junction
+temperature moves by T_LOG_STEP (see below).
 
 It is deliberately conservative: the fans only go quiet when *every*
 passthrough guest is answering with a fresh temperature. Any single guest
@@ -40,6 +41,8 @@ This script contains NO credentials. Everything is configurable via env:
     OUTLET_SENSOR   name of an iLO temperature sensor to log as "outlet"
                     when iLO exposes no Exhaust-context sensor (some
                     platforms, e.g. this DL385 Gen10 Plus, have none)
+    T_LOG_STEP      log a "junction ->" line when the hottest junction moves
+                    this many degC since the last logged line (default 1)
 
 The ILO_* variables are OPTIONAL: without them the decider still runs, it
 just logs value changes without the fan speeds / air temperatures.
@@ -99,6 +102,7 @@ THERMAL_URL = (f"https://{ILO_ADDR}/redfish/v1/Chassis/1/Thermal/"
                if ILO_ADDR else None)
 THERMO_TIMEOUT = float(os.environ.get("THERMO_TIMEOUT", "10"))
 OUTLET_SENSOR = os.environ.get("OUTLET_SENSOR", "")
+T_LOG_STEP = float(os.environ.get("T_LOG_STEP", "1.0"))
 
 # --- the producer that runs INSIDE each guest -------------------------------
 # Launched over qemu guest-agent. It finds every AMD GPU hwmon sysfs dir
@@ -286,13 +290,11 @@ def format_gpus(guests):
     return " ".join(parts)
 
 
-def log_value_change(value, guests):
-    """Log a fan-value change, with the measured GPU temps, the current fan
-    speeds and the inlet/outlet air temperatures from iLO. The iLO GET runs
-    in a background thread so it can never block the decision loop (see the
-    note at THERMAL_URL)."""
-    base = (f"fan value -> {value} ({len(guests)} guest(s))"
-            f" | gpus: {format_gpus(guests)}")
+def log_event(base, guests):
+    """Log one line (already assembled in `base`) with the current fan
+    speeds and the inlet/outlet air temperatures from iLO appended. The iLO
+    GET runs in a background thread so it can never block the decision loop
+    (see the note at THERMAL_URL)."""
     if THERMAL_URL is None:
         log(base)
         return
@@ -337,7 +339,8 @@ def main():
 
     guests = {}            # vmid -> Guest
     last_discover = 0.0
-    last_value = None      # for a one-line log when the fan value changes
+    last_value = None      # last logged fan value
+    last_log_temp = None   # hottest junction (degC) at the last logged line
 
     while True:
         for key, _ in sel.select(timeout=POLL):
@@ -407,8 +410,8 @@ def main():
 
         # decide the value — conservative: any doubt -> 0 (60%)
         value = 0
+        hottest = None
         if guests:
-            hottest = None
             ok = True
             for g in guests.values():
                 if g.junction is None or (now - g.last_seen) > FRESH:
@@ -418,9 +421,20 @@ def main():
                 hottest = t if hottest is None else max(hottest, t)
             if ok and hottest is not None:
                 value = temp_to_value(hottest)  # the hottest GPU decides the fan speed
+        # Log the cooling state when the fan value changes, and also on any
+        # temperature movement of >= T_LOG_STEP so the junction trace shows
+        # up in the logs even while the fan value is unchanged.
+        guests_part = f" | gpus: {format_gpus(guests)}"
         if value != last_value:
-            log_value_change(value, guests)
+            log_event(f"fan value -> {value} ({len(guests)} guest(s)){guests_part}",
+                      guests)
             last_value = value
+            last_log_temp = hottest
+        elif (hottest is not None and
+              (last_log_temp is None or abs(hottest - last_log_temp) >= T_LOG_STEP)):
+            log_event(f"junction -> {hottest:.1f} ({len(guests)} guest(s)){guests_part}",
+                      guests)
+            last_log_temp = hottest
         write_desired(value)
 
 

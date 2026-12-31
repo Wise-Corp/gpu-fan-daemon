@@ -32,6 +32,9 @@ and holds the watchdog.
  │  · discovers passthrough guests  │◄────────────►│  · reads every GPU's      │
  │  · computes conservative value   │  (CID=VMID)  │    junction/edge/memory   │
  │    writes /run/gpu-fan/desired   │              │    from hwmon sysfs       │
+ │  · on value change, logs fan     │              │                           │
+ │    speeds + air temps (read-only │              │                           │
+ │    GET of iLO Thermal)           │              │                           │
  └───────────────┬──────────────────┘              └──────────────────────────┘
                  ▼
  ┌────────────────────────────────────────────────────────────┐
@@ -43,6 +46,9 @@ and holds the watchdog.
                  ▼
             iLO 5 (Redfish)
 ```
+
+(The decider's iLO access is **read-only** and used only for the change-time
+log; the setter stays the only process that ever writes to iLO.)
 
 ### `gpu-fan-setter` — the actuator and watchdog
 
@@ -62,7 +68,7 @@ Kill the decider and the fans return to 60% within `LEASE` seconds.
 
 ### `gpu-fan-decider` — the policy daemon
 
-The complex part. It has three jobs:
+The complex part. It has four jobs:
 
 1. **Discover** every Proxmox guest that has a PCI-passthrough device, by
    reading the *active* section of each `/etc/pve/qemu-server/*.conf` (no
@@ -70,6 +76,9 @@ The complex part. It has three jobs:
 2. **Read** each such guest's GPU temperatures.
 3. **Decide** one fan value with a conservative rule (below), and write it to
    `/run/gpu-fan/desired`.
+4. **Log** — whenever the fan value *changes*, measure the fan speeds and the
+   inlet/outlet air temperatures (a read-only iLO GET) and log them with the
+   change line (below).
 
 #### How the temperature travels (no guest install beyond qemu-guest-agent)
 
@@ -113,6 +122,28 @@ streams `n=1 j0=… e0=… m0=…` — backward compatible.
   **hottest** GPU across all guests.
 * 60% is always the default state.
 
+#### Thermal log on every value change
+
+Each time the decider changes the fan value it also measures the current
+cooling state and logs it in the same line, in the daemon's normal log
+(journald):
+
+```
+gpu-fan-decider: fan value -> 12 (3 guest(s)) | fans: Fan 1=34% Fan 2=34% Fan 3=34% Fan 4=34% Fan 5=34% Fan 6=34% | inlet=23.0°C outlet=41.0°C
+```
+
+* `fans:` — every fan iLO reports in `/redfish/v1/Chassis/1/Thermal`
+  (`Fans[]`, name + reading + units), typically the 6 chassis fans.
+* `inlet=…` / `outlet=…` — the air temperatures: the first `Temperatures[]`
+  entry whose `PhysicalContext` is `Intake` / `Exhaust`.
+* The measurement is a **read-only GET** that runs in a **background thread**
+  so a slow or dead iLO can never stall the decision loop (a stalled loop
+  would age `desired` past the setter's lease and briefly force 60% for no
+  reason).
+* The `ILO_*` variables are optional for the decider: without them it logs
+  the bare change line; if iLO is unreachable it logs
+  `thermals: read failed: <reason>`. Fan control is unaffected either way.
+
 #### Temperature → fan value
 
 One integer step at a time (`0..50`, never quantised), linear between two
@@ -128,10 +159,12 @@ Both edges are env-tunable (`T_QUIET`, `T_MAX`).
 
 ## Credentials — none in the code or the package
 
-The scripts contain **no credentials**. `gpu-fan-setter` reads
+The scripts contain **no credentials**. Both daemons read
 `ILO_ADDR` / `ILO_USER` / `ILO_PASS` from the environment only (systemd
 injects them from `/etc/gpu-fan/ilo.env`, which never leaves the host and is
-`chmod 600`). The repo ships only `ilo.env.example` as a template.
+`chmod 600`). The repo ships only `ilo.env.example` as a template. The setter
+needs the credentials to PATCH; the decider only uses them for the read-only
+thermal GET at value-change time and runs fine without them.
 
 ## Requirements
 
@@ -158,10 +191,10 @@ scripts in `/usr/local/sbin`, the units in `/etc/systemd/system`, ships
 
 ```bash
 # build (plain dpkg-deb, no debhelper needed)
-./build-deb.sh          # -> gpu-fan-daemon_1.0.0_all.deb
+./build-deb.sh          # -> gpu-fan-daemon_1.0.1_all.deb
 
 # install on the Proxmox host (root); provide credentials via env
-ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.0_all.deb
+ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.1_all.deb
 
 # the package does NOT auto-start the services (the setter would crash-loop
 # until ilo.env exists). After the credentials file is in place:
@@ -193,6 +226,7 @@ ss --vsock -l                 # host is listening on the vsock port
 cat /run/gpu-fan/desired      # 0 = 60%, 50 = 30%
 curl -sku "$ILO_USER:$ILO_PASS" "https://$ILO_ADDR/redfish/v1/Chassis/1/Thermal" \
   | jq '.Fans[] | {Name, Reading, ReadingUnits}'
+journalctl -u gpu-fan-decider -n 20 | grep "fan value"   # change lines carry fans + air temps
 ```
 
 Idle GPUs → `desired` is 50 and fans ~30%; under load the value drops toward 0
@@ -218,18 +252,19 @@ Fail-safe checks:
 
 ## Configuration (env)
 
-| Variable      | Default         | Meaning                                            |
-|---------------|-----------------|----------------------------------------------------|
-| `ILO_ADDR`    | (required)      | iLO hostname/IP                                    |
-| `ILO_USER`    | (required)      | iLO user with Redfish permission                   |
-| `ILO_PASS`    | (required)      | its password                                       |
-| `STATE_DIR`   | `/run/gpu-fan`  | where the decider writes `desired`                 |
-| `VSOCK_PORT`  | `1234`          | vsock port shared by all guests                    |
-| `T_QUIET`     | `45`            | junction (°C) at/below which fans go quietest      |
-| `T_MAX`       | `75`            | junction (°C) at/above which fans go loudest       |
-| `FRESH`       | `3`             | temp older than this (s) = "not responding"        |
-| `LEASE`       | `5`             | stale `desired` older than this (s) = fall back    |
-| `REASSERT`    | `30`            | re-PATCH interval (s), even if unchanged           |
+| Variable         | Default         | Meaning                                            |
+|------------------|-----------------|----------------------------------------------------|
+| `ILO_ADDR`       | (setter: required) | iLO hostname/IP (decider: optional, thermal log) |
+| `ILO_USER`       | (setter: required) | iLO user with Redfish permission                 |
+| `ILO_PASS`       | (setter: required) | its password                                     |
+| `STATE_DIR`      | `/run/gpu-fan`  | where the decider writes `desired`                 |
+| `VSOCK_PORT`     | `1234`          | vsock port shared by all guests                    |
+| `T_QUIET`        | `45`            | junction (°C) at/below which fans go quietest      |
+| `T_MAX`          | `75`            | junction (°C) at/above which fans go loudest       |
+| `FRESH`          | `3`             | temp older than this (s) = "not responding"        |
+| `LEASE`          | `5`             | stale `desired` older than this (s) = fall back    |
+| `REASSERT`       | `30`            | re-PATCH interval (s), even if unchanged           |
+| `THERMO_TIMEOUT` | `10`            | iLO thermal GET timeout (s), decider log only      |
 
 ## License
 

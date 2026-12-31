@@ -6,6 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 # Must run as root: needs to call `qm` (guest-agent exec) and bind a vsock socket.
+# Same iLO creds file as the setter, but optional here: the decider only
+# reads iLO (a GET of the Thermal resource) to log fan speeds and air
+# temperatures when the fan value changes.
+EnvironmentFile=-/etc/gpu-fan/ilo.env
 ExecStart=/usr/local/sbin/gpu-fan-decider
 Restart=always
 RestartSec=2

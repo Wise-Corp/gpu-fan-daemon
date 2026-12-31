@@ -4,7 +4,10 @@ gpu-fan-decider — the fan policy daemon.
 
 Reads the GPU temperature of every Proxmox guest that has a PCI-passthrough
 card, and publishes the fan value that gpu-fan-setter should apply. It never
-writes to iLO itself; it only writes one integer to /run/gpu-fan/desired.
+writes to iLO; it only writes one integer to /run/gpu-fan/desired. The one
+thing it does read from iLO is the Chassis Thermal resource — and only to
+log the fan speeds and the inlet/outlet air temperatures whenever the fan
+value changes (see THERMO_* below).
 
 It is deliberately conservative: the fans only go quiet when *every*
 passthrough guest is answering with a fresh temperature. Any single guest
@@ -30,15 +33,27 @@ This script contains NO credentials. Everything is configurable via env:
     T_QUIET      junction temp (degC) at/below which fans go quietest (45)
     T_MAX        junction temp (degC) at/above which fans go loudest (75)
     FRESH        a guest temp older than this many seconds = "not responding"
+    ILO_ADDR     iLO hostname/IP, for the change-time thermal log only
+    ILO_USER     iLO user with Redfish permission (read-only use)
+    ILO_PASS     its password
+    THERMO_TIMEOUT  seconds to wait for the iLO thermal GET (default 10)
+
+The ILO_* variables are OPTIONAL: without them the decider still runs, it
+just logs value changes without the fan speeds / air temperatures.
 """
 
+import base64
+import json
 import os
 import re
 import selectors
 import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 
 def log(msg):
     print(f"gpu-fan-decider: {msg}", file=sys.stderr, flush=True)
@@ -65,6 +80,21 @@ T_MAX = float(os.environ.get("T_MAX", "75"))
 
 STATE_DIR = os.environ.get("STATE_DIR", "/run/gpu-fan")
 DESIRED_FILE = os.path.join(STATE_DIR, "desired")
+
+# --- iLO thermal logging (read-only) ----------------------------------------
+# Whenever the fan value changes, the decider GETs iLO's Chassis Thermal
+# resource and appends the fan speeds and the inlet/outlet air temperatures
+# to the change log line. It never WRITES to iLO — that stays the setter's
+# exclusive job. The GET runs in a background thread: a slow or dead iLO
+# must never stall the decision loop, because a stalled loop would age the
+# "desired" file past the setter's lease and briefly force 60% for no
+# reason. If ILO_ADDR is empty, changes are logged without thermals.
+ILO_ADDR = os.environ.get("ILO_ADDR", "")
+ILO_USER = os.environ.get("ILO_USER", "")
+ILO_PASS = os.environ.get("ILO_PASS", "")
+THERMAL_URL = (f"https://{ILO_ADDR}/redfish/v1/Chassis/1/Thermal/"
+               if ILO_ADDR else None)
+THERMO_TIMEOUT = float(os.environ.get("THERMO_TIMEOUT", "10"))
 
 # --- the producer that runs INSIDE each guest -------------------------------
 # Launched over qemu guest-agent. It finds every AMD GPU hwmon sysfs dir
@@ -188,6 +218,65 @@ def write_desired(value):
     os.replace(tmp, DESIRED_FILE)  # atomic: the setter never reads a half-written file
 
 
+def read_thermals():
+    """GET iLO's Thermal resource (read-only) and return
+    (fan_strings, intake_c, exhaust_c): fan_strings is a list of
+    "Name=Reading Units" entries for every fan iLO reports; the two air
+    temperatures are the first Intake/Exhaust sensors, or None. Raises on
+    any failure (network, auth, JSON)."""
+    auth = base64.b64encode(f"{ILO_USER}:{ILO_PASS}".encode()).decode()
+    # iLO ships a self-signed cert; we accept it rather than shipping a CA
+    # (same policy as gpu-fan-setter).
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(THERMAL_URL, method="GET")
+    req.add_header("Authorization", "Basic " + auth)
+    with urllib.request.urlopen(req, timeout=THERMO_TIMEOUT, context=ctx) as resp:
+        data = json.loads(resp.read().decode())
+    fans = []
+    for f in data.get("Fans", []):
+        r = f.get("Reading")
+        u = f.get("ReadingUnits", "")
+        if u == "Percent":
+            u = "%"
+        fans.append(f"{f.get('Name', '?')}={r if r is not None else '-'}{u}")
+    intake = exhaust = None
+    for t in data.get("Temperatures", []):
+        v = t.get("ReadingCelsius")
+        if v is None:
+            continue
+        pc = t.get("PhysicalContext", "")
+        if pc == "Intake" and intake is None:
+            intake = v
+        elif pc == "Exhaust" and exhaust is None:
+            exhaust = v
+    return fans, intake, exhaust
+
+
+def log_value_change(value, n_guests):
+    """Log a fan-value change, with the current fan speeds and inlet/outlet
+    air temperatures from iLO. The iLO GET runs in a background thread so it
+    can never block the decision loop (see the note at THERMAL_URL)."""
+    base = f"fan value -> {value} ({n_guests} guest(s))"
+    if THERMAL_URL is None:
+        log(base)
+        return
+
+    def fetch():
+        try:
+            fans, inlet, exhaust = read_thermals()
+            msg = base + f" | fans: {' '.join(fans) if fans else 'none'}"
+            if inlet is not None:
+                msg += f" | inlet={inlet}\u00b0C"
+            if exhaust is not None:
+                msg += f" | outlet={exhaust}\u00b0C"
+            log(msg)
+        except Exception as exc:
+            log(base + f" | thermals: read failed: {exc}")
+    threading.Thread(target=fetch, daemon=True).start()
+
+
 class Guest:
     def __init__(self, vmid):
         self.vmid = vmid
@@ -294,7 +383,7 @@ def main():
             if ok and hottest is not None:
                 value = temp_to_value(hottest)  # the hottest GPU decides the fan speed
         if value != last_value:
-            log(f"fan value -> {value} ({len(guests)} guest(s))")
+            log_value_change(value, len(guests))
             last_value = value
         write_desired(value)
 

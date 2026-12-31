@@ -1,117 +1,236 @@
 # gpu-fan-daemon
 
-Let HPE iLO 5 fans run quiet on a server with one or more *non-HPE* GPUs,
-while keeping the hardware fail-safe (60% duty) as the default whenever
-anything is uncertain.
+Quiet the fans on an HPE server whose iLO 5 can't see the temperature of a
+non-HPE GPU, without giving up the safety net.
 
-Tested on an HPE ProLiant Gen10+ server with iLO 5.
-
-HPE iLO 5's fail-safe cooling policy only reads the temperature of
-HPE-qualified PCIe cards. For any other high-power card it can't see a
-temperature, so it pins every fan at 60% — loud, but safe. This daemon reads
-the GPU temperature itself and drives the one software lever that moves the
-fans, `Oem.Hpe.FanPercentAdjust`, so they go quiet only when every GPU is
-actually cool.
-
-## How it works
-
-Two small processes, split so the safety-critical part stays tiny:
-
-- **`gpu-fan-decider`** — the policy. Discovers every Proxmox guest with a
-  PCI-passthrough device, reads each GPU junction temperature over
-  virtio-vsock (an in-guest "producer" launched once via the qemu guest
-  agent — nothing is installed on the guest), and writes one conservative
-  fan value.
-- **`gpu-fan-setter`** — the actuator and watchdog. The *only* process that
-  writes to iLO. It re-applies the decider's value, and if the decider stops
-  telling it what to do, it reverts to 0 (60%).
-
-The value is `Oem.Hpe.FanPercentAdjust`, an integer bias whose effect on
-iLO 5 is `duty% = 60 - 0.6 * value`:
+When you PCI-passthrough an AMD Radeon AI Pro (or any non-HPE-qualified) GPU
+to a Proxmox guest, iLO 5's fail-safe cooling policy can't read that card's
+temperature, so it pins **all fans at 60% duty** — the safe default, but loud.
+This project lets the fans drop to **30%** while the GPU is actually cool, and
+rams them back to **60%** as it heats up, by driving iLO 5's Redfish
+`Oem.Hpe.FanPercentAdjust` property.
 
 ```
-value 0  -> 60% duty (default, safe)
-value 50 -> 30% duty (quietest)
+duty% = 60 - 0.6 * value          value 0 -> 60% (iLO default), value 50 -> 30%
 ```
 
-The fans only leave 60% when *every* passthrough guest is answering with a
-fresh temperature, and the hottest GPU decides the value. Any guest missing,
-silent, or dead → 60%. **If any doubt, 60%.**
+The one safety guarantee, everywhere: **if anything is unknown, the fans go to
+60%.** There is no quieter state that isn't backed by a fresh temperature
+reading.
 
-## Temperature → value
+## Architecture — two daemons
 
-The junction temperature drives a linear ramp, one unit at a time (0..50):
+The daemon is split into two systemd services on the Proxmox host. The split
+is the point: the complicated part can crash or hang without ever leaving the
+fans in an unsafe state, because the safety-critical part is deliberately tiny
+and holds the watchdog.
 
 ```
-≤ 45 °C       -> 50  (30% duty)
-≥ 75 °C       -> 0   (60% duty)
-in between    -> round(50 * (75 - T) / 30)
+                     Proxmox host                        guest VM(s)
+ ┌──────────────────────────────────┐              ┌──────────────────────────┐
+ │  gpu-fan-decider  (policy)       │  virtio-vsock│  producer (qemu-ga exec)  │
+ │  · discovers passthrough guests  │◄────────────►│  · reads every GPU's      │
+ │  · computes conservative value   │  (CID=VMID)  │    junction/edge/memory   │
+ │    writes /run/gpu-fan/desired   │              │    from hwmon sysfs       │
+ └───────────────┬──────────────────┘              └──────────────────────────┘
+                 ▼
+ ┌────────────────────────────────────────────────────────────┐
+ │  gpu-fan-setter  (actuator / WATCHDOG)                     │
+ │  · the ONLY process that PATCHes iLO                        │
+ │  · re-applies "desired", reverts to 0 if it goes stale      │
+ │      PATCH /redfish/v1/Chassis/1/Thermal {FanPercentAdjust} │
+ └────────────────────────────────────────────────────────────┘
+                 ▼
+            iLO 5 (Redfish)
 ```
 
-75 °C is deliberately below the point where a GPU gets hot, so the fans ramp
-to full well before trouble. Both edges are configurable (`T_QUIET`, `T_MAX`).
+### `gpu-fan-setter` — the actuator and watchdog
+
+This is *the* component responsible for setting the fan speed. It never reads
+a temperature and never talks to a VM. It only:
+
+1. reads the latest `desired` value (a single integer in
+   `/run/gpu-fan/desired`, written atomically by the decider) and how old it
+   is;
+2. PATCHes that value into iLO;
+3. if the value is older than `LEASE` seconds — i.e. the decider has *stopped
+   telling it what to do* — reverts to **0 = 60%**.
+
+So the watchdog is the setter's own fallback, not a separate timer: the fans
+default to 60% and only move off 60% while a fresh instruction keeps arriving.
+Kill the decider and the fans return to 60% within `LEASE` seconds.
+
+### `gpu-fan-decider` — the policy daemon
+
+The complex part. It has three jobs:
+
+1. **Discover** every Proxmox guest that has a PCI-passthrough device, by
+   reading the *active* section of each `/etc/pve/qemu-server/*.conf` (no
+   `qm` subprocess per VM, no hardcoded VMIDs).
+2. **Read** each such guest's GPU temperatures.
+3. **Decide** one fan value with a conservative rule (below), and write it to
+   `/run/gpu-fan/desired`.
+
+#### How the temperature travels (no guest install beyond qemu-guest-agent)
+
+Reading a temperature over SSH/guest-exec every second would pay
+process-spawn overhead every time. Instead the channel is **virtio-vsock**:
+
+1. The decider opens an `AF_VSOCK` listener on the host.
+2. For each passthrough guest it launches a tiny in-guest **producer** once,
+   via `qm guest exec` (the qemu guest agent). The producer reads the AMD
+   hwmon sensors from sysfs and streams one line per second to the host over
+   vsock, reconnecting if the connection drops. It is a throwaway
+   `python3 -c` one-liner — nothing is installed on the guest.
+3. The host identifies each stream by the connection's **vsock CID**, using
+   the convention `guest-cid == VMID`, so mapping a stream back to a VM is
+   trivial and can't be spoofed by the guest.
+
+#### Dual-GPU monitoring
+
+A guest can have **more than one** passthrough GPU. The producer finds *every*
+GPU hwmon directory that exposes a junction sensor (`temp2_input`) — not just
+the first — and streams all of them, one sample per line with a per-card
+index and a card count:
+
+```
+n=2 j0=45000 e0=41000 m0=55000 j1=68000 e1=62000 m1=72000
+```
+
+`j` is junction, `e` is edge, `m` is memory (all millidegrees C); the index is
+the card number; `n` is how many cards the guest sees. The decider parses
+every card's junction and takes the **hottest**. A single-card guest simply
+streams `n=1 j0=… e0=… m0=…` — backward compatible.
+
+#### Conservative policy ("if any doubt, 60%")
+
+* If **any** passthrough guest is missing, not responding, or its stream dies
+  mid-flight → value **0** (60%).
+* If a guest reports a card count `n` but any of its cards `0..n-1` is missing
+  from the sample → the whole guest is treated as silent → **60%**.
+* Only when **every** passthrough guest is answering with a *fresh*
+  temperature for **every** card does the fan value leave 0, driven by the
+  **hottest** GPU across all guests.
+* 60% is always the default state.
+
+#### Temperature → fan value
+
+One integer step at a time (`0..50`, never quantised), linear between two
+edges:
+
+```
+junction ≤ 45 °C  ->  value 50   (30% duty, quietest)
+junction ≥ 75 °C  ->  value 0    (60% duty, loudest/safe)
+45 < junction < 75 -> value = round(50 * (75 - T) / 30)
+```
+
+Both edges are env-tunable (`T_QUIET`, `T_MAX`).
+
+## Credentials — none in the code or the package
+
+The scripts contain **no credentials**. `gpu-fan-setter` reads
+`ILO_ADDR` / `ILO_USER` / `ILO_PASS` from the environment only (systemd
+injects them from `/etc/gpu-fan/ilo.env`, which never leaves the host and is
+`chmod 600`). The repo ships only `ilo.env.example` as a template.
 
 ## Requirements
 
-- A Proxmox VE host (the daemons run there, as root).
-- One or more guests with a GPU passed through (PCI passthrough).
-- The stock `qemu-guest-agent` and `python3` inside each guest — nothing else.
-- HPE iLO 5 (or an iLO whose `FanPercentAdjust` maps the same way — verify
-  per model).
-- The `vhost_vsock` kernel module on the host.
+* An HPE server with iLO 5 (the `duty = 60 - 0.6 * value` bias is iLO 5;
+  re-verify the mapping on other iLO generations by reading
+  `/redfish/v1/Chassis/1/Thermal` while setting a test value).
+* Proxmox VE (the decider reads `/etc/pve/qemu-server/` and uses `qm`).
+* `python3` on the host and on each guest (stdlib only — `socket`, `urllib`,
+  `subprocess`, `selectors`; no pip dependencies).
+* Root on the host. Each guest needs only the stock `qemu-guest-agent` and a
+  kernel (≥ 5.x) that auto-loads virtio-vsock.
 
-## Install
+## Install (`.deb`)
 
-Host side:
+The repo builds a `.deb` that installs everything with `dpkg -i`. It puts the
+scripts in `/usr/local/sbin`, the units in `/etc/systemd/system`, ships
+`ilo.env.example`, and its `postinst`:
 
-```sh
-modprobe vhost_vsock
-echo vhost_vsock > /etc/modules-load.d/gpu-fan-vsock.conf
-cd gpu-fan-daemon
-ILO_ADDR=... ILO_USER=... ILO_PASS=... ./install.sh
+* creates `/etc/gpu-fan/ilo.env` (mode 0600, populated from `ILO_*` env, only
+  if absent);
+* loads `vhost_vsock` and makes it persistent
+  (`/etc/modules-load.d/gpu-fan-vsock.conf`);
+* runs `systemctl daemon-reload`.
+
+```bash
+# build (plain dpkg-deb, no debhelper needed)
+./build-deb.sh          # -> gpu-fan-daemon_1.0.0_all.deb
+
+# install on the Proxmox host (root); provide credentials via env
+ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.0_all.deb
+
+# the package does NOT auto-start the services (the setter would crash-loop
+# until ilo.env exists). After the credentials file is in place:
+systemctl enable --now gpu-fan-setter
+systemctl enable --now gpu-fan-decider
 ```
 
-`install.sh` copies the two scripts to `/usr/local/sbin`, installs the
-systemd units, and writes `/etc/gpu-fan/ilo.env` (0600) from the environment
-variables you pass — credentials never live in the scripts.
+`install.sh` is an equivalent no-package installer (copies the same files and
+runs the same setup steps); it is superseded by the `.deb`.
 
-Per-guest vsock device (requires a guest restart):
+## Per-guest vsock device
 
-```sh
+Each passthrough guest needs a virtio-vsock device with `guest-cid == VMID`.
+This is a QEMU `args` change and takes effect only after the guest restarts:
+
+```bash
 qm set <VMID> --args '-device vhost-vsock-pci,guest-cid=<VMID>'
 qm reboot <VMID>
 ```
 
 The guest kernel auto-loads the virtio-vsock transport when the device
-appears; the convention is `guest-cid == VMID`.
+appears; no guest-side config is needed.
 
-## Configuration
+## Verify
 
-Everything is via environment variables (systemd injects them from
-`/etc/gpu-fan/ilo.env`):
+```bash
+systemctl status gpu-fan-setter gpu-fan-decider
+ss --vsock -l                 # host is listening on the vsock port
+cat /run/gpu-fan/desired      # 0 = 60%, 50 = 30%
+curl -sku "$ILO_USER:$ILO_PASS" "https://$ILO_ADDR/redfish/v1/Chassis/1/Thermal" \
+  | jq '.Fans[] | {Name, Reading, ReadingUnits}'
+```
 
-| var | default | meaning |
-|---|---|---|
-| `ILO_ADDR` / `ILO_USER` / `ILO_PASS` | — | iLO Redfish endpoint + credentials (setter) |
-| `T_QUIET` | 45 | junction °C at/below which fans are quietest |
-| `T_MAX` | 75 | junction °C at/above which fans are loudest |
-| `VSOCK_PORT` | 1234 | host vsock port shared by all guests |
-| `LEASE` | 5 | setter: seconds of silence before reverting to 60% |
+Idle GPUs → `desired` is 50 and fans ~30%; under load the value drops toward 0
+and the fans ramp back to 60% as the hottest junction approaches 75 °C.
 
-## Safety model
+Fail-safe checks:
 
-- **60% is always the default.** The setter reverts to it the moment the
-  decider stops commanding (watchdog), and iLO reverts to it on its own if
-  the setter is stopped.
-- A single silent guest forces 60% for the whole server, so multiple GPUs
-  can't lull the controller into under-cooling one of them.
+* `systemctl stop gpu-fan-decider` → within `LEASE` seconds `desired` goes
+  stale and the setter PATCHes 0 → fans back to 60%.
+* `systemctl stop gpu-fan-setter` → iLO reverts to its own default 60% (the
+  hardware fail-safe is independent of this project).
 
 ## Limitations
 
-- The `duty = 60 - 0.6 * value` bias is iLO 5 specific — re-verify on other
-  iLO generations.
-- The producer assumes the AMD `hwmon` layout (`temp1/2/3_input` = edge /
-  junction / memory under `card*/device/hwmon/*`); other vendors may need a
-  tweak to the `PRODUCER` string in `gpu-fan-decider`.
-- vsock is an unauthenticated local hypervisor channel — fine inside one
-  host, don't expose it beyond the host.
+* The `60 - 0.6 * value` bias is iLO 5 specific.
+* vsock is an unauthenticated local hypervisor channel — fine inside one host,
+  but don't expose it beyond the host.
+* The producer assumes the AMD hwmon exposes `temp1/2/3_input`
+  (edge/junction/memory) under a `card*/device/hwmon/*` path; other vendors'
+  naming may need a tweak to the `PRODUCER` string.
+* If both daemons are stopped, fans simply sit at iLO's default 60% — the safe
+  fallback, just loud.
+
+## Configuration (env)
+
+| Variable      | Default         | Meaning                                            |
+|---------------|-----------------|----------------------------------------------------|
+| `ILO_ADDR`    | (required)      | iLO hostname/IP                                    |
+| `ILO_USER`    | (required)      | iLO user with Redfish permission                   |
+| `ILO_PASS`    | (required)      | its password                                       |
+| `STATE_DIR`   | `/run/gpu-fan`  | where the decider writes `desired`                 |
+| `VSOCK_PORT`  | `1234`          | vsock port shared by all guests                    |
+| `T_QUIET`     | `45`            | junction (°C) at/below which fans go quietest      |
+| `T_MAX`       | `75`            | junction (°C) at/above which fans go loudest       |
+| `FRESH`       | `3`             | temp older than this (s) = "not responding"        |
+| `LEASE`       | `5`             | stale `desired` older than this (s) = fall back    |
+| `REASSERT`    | `30`            | re-PATCH interval (s), even if unchanged           |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -12,7 +12,7 @@
 #
 # NOTE: this only sets up the HOST side. Each passthrough guest still needs
 # its vsock device added before the decider can read its temperature — see
-# the docs (README.md), "Per-guest vsock device".
+# the README, "Per-guest vsock device".
 
 set -euo pipefail
 

@@ -16,8 +16,9 @@ qemu-guest-agent):
 
   1. This process opens a virtio-vsock listener on the Proxmox host.
   2. For each passthrough guest it launches a tiny in-guest "producer" via
-     `qm guest exec` (the qemu guest agent). The producer reads the AMD GPU
-     junction temperature from sysfs and streams it to the host over vsock.
+     `qm guest exec` (the qemu guest agent). The producer reads the junction,
+     edge and memory temperature of *every* AMD GPU in the guest from sysfs
+     and streams them to the host over vsock.
   3. The host identifies each stream by the connection's vsock CID. We use
      the convention guest-cid == VMID (set when the device is added — see
      docs), so the mapping is trivial.
@@ -66,9 +67,15 @@ STATE_DIR = os.environ.get("STATE_DIR", "/run/gpu-fan")
 DESIRED_FILE = os.path.join(STATE_DIR, "desired")
 
 # --- the producer that runs INSIDE each guest -------------------------------
-# Launched over qemu guest-agent. It finds the AMD GPU's hwmon sysfs dir
-# (the one exposing a "junction" temp2_input), then streams j=/e=/m= lines
+# Launched over qemu guest-agent. It finds every AMD GPU hwmon sysfs dir
+# (each one exposing a "junction" temp2_input) and streams one line per
+# sample carrying a per-card index, e.g.
+#
+#     n=2 j0=… e0=… m0=… j1=… e1=… m1=…
+#
 # to the host over vsock, reconnecting if the host or connection goes away.
+# "n=" is the number of cards the guest sees, so the host can tell when a
+# card drops out of the stream (and go to the safe 60%).
 PRODUCER = r'''
 import socket, time, glob, os
 # Single-instance guard: exit if another producer is already alive. Without
@@ -84,20 +91,32 @@ except (ProcessLookupError, ValueError, PermissionError):
     pass                                          # stale lock -> proceed
 open(_lock, "w").write(str(os.getpid()))
 def hw():
-    for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*"):
-        if os.path.exists(p + "/temp2_input"):
-            return p
-    raise SystemExit("no GPU hwmon found")
-S = hw()
+    # Every GPU hwmon dir exposing a junction sensor, one entry per card.
+    # With two passthrough GPUs in one guest both are found and read.
+    dirs = [p for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*")
+            if os.path.exists(p + "/temp2_input")]
+    dirs.sort()                                   # deterministic per-card index
+    if not dirs:
+        raise SystemExit("no GPU hwmon found")
+    return dirs
+DIRS = hw()
+def rd(p, name):
+    try:
+        return open(p + "/" + name).read().strip()
+    except Exception:
+        return ""                                 # missing sensor -> empty field
 while True:
     try:
         s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         s.connect((2, @PORT@))            # CID 2 = the host
         while True:
-            j = open(S + "/temp2_input").read().strip()  # junction, millideg C
-            e = open(S + "/temp1_input").read().strip()  # edge
-            m = open(S + "/temp3_input").read().strip()  # memory
-            s.sendall(("j=%s e=%s m=%s\n" % (j, e, m)).encode())
+            parts = ["n=%d" % len(DIRS)]
+            for i, p in enumerate(DIRS):
+                j = rd(p, "temp2_input")  # junction, millideg C
+                e = rd(p, "temp1_input")  # edge
+                m = rd(p, "temp3_input")  # memory
+                parts.append("j%d=%s e%d=%s m%d=%s" % (i, j, i, e, i, m))
+            s.sendall((" ".join(parts) + "\n").encode())
             time.sleep(1)
     except Exception:
         time.sleep(2)                     # connection lost -> reconnect
@@ -229,10 +248,18 @@ def main():
             g.buf += chunk
             while b"\n" in g.buf:
                 line, g.buf = g.buf.split(b"\n", 1)
-                m = re.search(r"j=(\d+)", line.decode(errors="ignore"))
-                if m:
-                    g.junction = int(m.group(1))
-                    g.last_seen = time.time()
+                text = line.decode(errors="ignore")
+                # A valid sample carries a card count "n=" and a junction for
+                # every card index 0..n-1 ("j0=… j1=…"). If the count is
+                # missing or any card lacks its junction, treat the sample as
+                # bad: the guest then goes stale and the fans revert to 60%.
+                nm = re.search(r"(?:^|\s)n=(\d+)", text)
+                if nm:
+                    n = int(nm.group(1))
+                    jt = {int(i): int(v) for i, v in re.findall(r"j(\d+)=(\d+)", text)}
+                    if n > 0 and all(k in jt for k in range(n)):
+                        g.junction = max(jt.values())   # hottest card in this guest
+                        g.last_seen = time.time()
 
         now = time.time()
 

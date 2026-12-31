@@ -1,0 +1,43 @@
+#!/bin/sh
+# Maintainer script for gpu-fan-daemon. Runs at dpkg -i / dpkg --configure.
+#
+# The package ships the scripts + systemd units as files; this script only
+# does the three runtime setup steps that can't be expressed as plain files:
+#   1. create /etc/gpu-fan/ilo.env (0600) from ILO_* env, only if absent;
+#   2. load vhost_vsock and make it persistent across reboots;
+#   3. systemctl daemon-reload so the units are picked up.
+#
+# It deliberately does NOT enable/start the services: gpu-fan-setter will
+# crash-loop until ilo.env is populated, so starting is left to the operator
+# after the credentials are in place (see the README).
+
+set -e
+
+ENVDIR=/etc/gpu-fan
+ENVFILE="$ENVDIR/ilo.env"
+
+# 1. iLO credentials file (never overwrite an existing one; 0600).
+mkdir -p "$ENVDIR"
+if [ ! -f "$ENVFILE" ] && \
+   [ -n "${ILO_ADDR:-}" ] && [ -n "${ILO_USER:-}" ] && [ -n "${ILO_PASS:-}" ]; then
+    umask 077
+    printf 'ILO_ADDR=%s\nILO_USER=%s\nILO_PASS=%s\n' \
+        "$ILO_ADDR" "$ILO_USER" "$ILO_PASS" > "$ENVFILE"
+    echo "gpu-fan-daemon: wrote $ENVFILE (from ILO_* env)"
+fi
+if [ -f "$ENVFILE" ]; then
+    chmod 600 "$ENVFILE"
+fi
+
+# 2. vhost_vsock kernel module, persistent.
+if command -v modprobe >/dev/null 2>&1; then
+    modprobe vhost_vsock 2>/dev/null || true
+fi
+echo vhost_vsock > /etc/modules-load.d/gpu-fan-vsock.conf
+
+# 3. reload systemd so the shipped units are seen.
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+fi
+
+exit 0

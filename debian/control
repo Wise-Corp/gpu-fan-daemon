@@ -1,0 +1,13 @@
+Package: gpu-fan-daemon
+Version: 1.0.0
+Architecture: all
+Maintainer: gpu-fan-daemon maintainers <gpu-fan-daemon@localhost>
+Section: admin
+Priority: optional
+Depends: python3
+Description: HPE iLO fan controller for PCI-passthrough GPUs
+ Two systemd daemons that read the temperature of PCI-passthrough GPUs
+ (via an in-guest producer over virtio-vsock) and drive iLO 5's
+ Oem.Hpe.FanPercentAdjust to keep the fans quiet when the cards are cool
+ and ramp them to the safe 60% when any card is hot, with a conservative
+ watchdog that reverts to 60% whenever a temperature goes stale.

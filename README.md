@@ -204,10 +204,10 @@ scripts in `/usr/local/sbin`, the units in `/etc/systemd/system`, ships
 
 ```bash
 # build (plain dpkg-deb, no debhelper needed)
-./build-deb.sh          # -> gpu-fan-daemon_1.0.3_all.deb
+./build-deb.sh          # -> gpu-fan-daemon_1.0.4_all.deb
 
 # install on the Proxmox host (root); provide credentials via env
-ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.3_all.deb
+ILO_ADDR=ilo.example.com ILO_USER=admin ILO_PASS='…' dpkg -i gpu-fan-daemon_1.0.4_all.deb
 
 # the package does NOT auto-start the services (the setter would crash-loop
 # until ilo.env exists). After the credentials file is in place:

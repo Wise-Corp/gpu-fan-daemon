@@ -9,7 +9,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${1:-1.0.3}"
+VERSION="${1:-1.0.4}"
 OUT="${2:-$HERE}"
 PKG="gpu-fan-daemon_${VERSION}_all"
 

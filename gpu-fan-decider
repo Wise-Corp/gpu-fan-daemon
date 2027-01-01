@@ -70,11 +70,20 @@ CID_ANY = 0xFFFFFFFF                          # bind the host listener on "any"
 VSOCK_PORT = int(os.environ.get("VSOCK_PORT", "1234"))
 
 # --- policy timing (seconds) ------------------------------------------------
-FRESH = float(os.environ.get("FRESH", "3"))       # temp older than this = not responding
-REAP = float(os.environ.get("REAP", "30"))        # close a connection silent this long
-RELAUNCH = float(os.environ.get("RELAUNCH", "10"))  # min gap between producer (re)launches
-DISCOVERY = float(os.environ.get("DISCOVERY", "15"))  # re-scan guests this often
+# The producer samples the GPU junction once every 5 s (its time.sleep); the
+# rest of the timing is sized around that. Measuring this slowly keeps the
+# vsock/qemu channel quiet and is still far faster than the ~20 s the fans
+# take to react.
+FRESH = float(os.environ.get("FRESH", "15"))      # temp older than this = not responding
+REAP = float(os.environ.get("REAP", "60"))        # close a connection silent this long
+RELAUNCH = float(os.environ.get("RELAUNCH", "30"))  # min gap between producer (re)launches
+DISCOVERY = float(os.environ.get("DISCOVERY", "60"))  # re-scan guests this often
 POLL = float(os.environ.get("POLL", "1"))         # loop interval
+# qga ping cadence: fast while the agent answers, slow while it is failing.
+# Backing off to PING_FAIL when down keeps a wedged guest-agent channel from
+# being hammered; once a ping succeeds we resume the fast PING_OK pace.
+PING_OK = float(os.environ.get("PING_OK", "20"))       # ping interval while healthy (s)
+PING_FAIL = float(os.environ.get("PING_FAIL", "120"))  # ping interval while failing (s)
 
 # --- temperature -> fan value ----------------------------------------------
 # Junction temp drives a linear ramp between two edges:
@@ -155,7 +164,7 @@ while True:
                 m = rd(p, "temp3_input")  # memory
                 parts.append("j%d=%s e%d=%s m%d=%s" % (i, j, i, e, i, m))
             s.sendall((" ".join(parts) + "\n").encode())
-            time.sleep(1)
+            time.sleep(5)                      # one sample every 5 s (was 1 s)
     except Exception:
         time.sleep(2)                     # connection lost -> reconnect
 '''.replace("@PORT@", str(VSOCK_PORT))
@@ -169,6 +178,13 @@ def qm(*args):
     except subprocess.TimeoutExpired:
         # treat as "nothing found" — the conservative default (60%)
         return subprocess.CompletedProcess(args, returncode=1, stdout="", stderr="")
+
+
+def ping_qga(vmid):
+    """Return True if the guest agent answers a ping. This is the liveness
+    gate for producer launches: while the agent is failing we hold off, and
+    only (re)launch the producer once a ping actually succeeds."""
+    return qm("agent", vmid, "ping").returncode == 0
 
 
 def discover_guests():
@@ -322,6 +338,8 @@ class Guest:
         self.junctions = {}      # last good sample per card: {card_index: millideg C}
         self.last_seen = 0.0     # time of last good line
         self.last_launch = 0.0   # when we last (re)launched its producer
+        self.ping_ok = False     # did the last qga ping succeed?
+        self.last_ping = 0.0     # when we last pinged the guest agent
 
 
 def main():
@@ -391,14 +409,25 @@ def main():
 
         now = time.time()
 
-        # (re)launch producers for guests that are not currently connected
+        # discover passthrough guests (roster only; the ping/launch cadence
+        # below does the actual producer management)
         if now - last_discover >= DISCOVERY:
             last_discover = now
             for vmid in discover_guests():
-                g = guests.setdefault(vmid, Guest(vmid))
-                if g.sock is None and (now - g.last_launch) >= RELAUNCH:
-                    launch_producer(vmid)
-                    g.last_launch = now
+                guests.setdefault(vmid, Guest(vmid))
+
+        # Ping each guest's agent on an adaptive cadence, and (re)launch its
+        # producer. While the agent is failing we back the ping off to
+        # PING_FAIL so a wedged channel is not hammered; once a ping succeeds
+        # we resume the fast PING_OK pace and launch the producer.
+        for g in guests.values():
+            interval = PING_OK if g.ping_ok else PING_FAIL
+            if now - g.last_ping >= interval:
+                g.last_ping = now
+                g.ping_ok = ping_qga(g.vmid)
+            if g.ping_ok and g.sock is None and (now - g.last_launch) >= RELAUNCH:
+                launch_producer(g.vmid)
+                g.last_launch = now
 
         # reap connections that went silent (producer hung) to force a clean retry
         for g in guests.values():
